@@ -49,9 +49,104 @@ CONTROL_RUNTIME_JS = r"""
     node.setAttribute('data-rep-op', o.id);
     target.insertAdjacentElement('afterend', node);
   }
+  // ------------------------------------------------------------ site-wide colors and fonts
+  const paint = document.createElement('canvas').getContext('2d'), parsed = new Map(), siteDone = new WeakMap(), sheetSeen = new WeakMap();
+  const COLOR_RE = /#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|\b(?:white|black)\b/gi;
+  function parseColor(value) {
+    if (parsed.has(value)) return parsed.get(value);
+    paint.fillStyle = '#010203'; paint.fillStyle = value; const a = paint.fillStyle;
+    paint.fillStyle = '#040506'; paint.fillStyle = value; const b = paint.fillStyle;
+    let out = null;
+    if (a === b) {
+      const m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)/.exec(a);
+      out = m ? {hex: '#' + [m[1], m[2], m[3]].map(v => (+v).toString(16).padStart(2, '0')).join(''), a: m[4] === undefined ? 1 : +m[4]}
+              : {hex: a, a: 1};
+    }
+    parsed.set(value, out);
+    return out;
+  }
+  function withAlpha(hex, a) {
+    if (a >= 1) return hex;
+    const n = parseInt(hex.slice(1), 16);
+    return 'rgba(' + (n >> 16) + ', ' + ((n >> 8) & 255) + ', ' + (n & 255) + ', ' + a + ')';
+  }
+  function swapValue(value, prop, o) {
+    if (o.kind === 'recolor') {
+      if (!/color|background|border|outline|fill|stroke|shadow|gradient|^--/.test(prop)) return value;
+      return value.replace(COLOR_RE, t => { const c = parseColor(t); return c && c.hex === o.from ? withAlpha(o.to, c.a) : t; });
+    }
+    if (prop !== 'font-family' && !prop.startsWith('--')) return value;
+    const name = o.from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return value.replace(new RegExp('(^|,)(\\s*)(["\']?)' + name + '\\3(?=\\s*(?:,|$))', 'gi'), (_m, a, b) => a + b + '"' + o.to + '"');
+  }
+  function fixStyle(style, list) {
+    let seen = siteDone.get(style);
+    if (!seen) siteDone.set(style, seen = new Set());
+    const todo = list.filter(o => !seen.has(o.id));
+    if (!todo.length) return;
+    for (let i = style.length - 1; i >= 0; i--) {
+      const p = style[i], old = style.getPropertyValue(p);
+      let v = old;
+      for (const o of todo) v = swapValue(v, p, o);
+      if (v !== old) style.setProperty(p, v, style.getPropertyPriority(p));
+    }
+    todo.forEach(o => seen.add(o.id));
+  }
+  function fixRules(rules, list) {
+    for (const r of rules) {
+      if (r.style) fixStyle(r.style, list);
+      if (r.cssRules) fixRules(r.cssRules, list);
+    }
+  }
+  let siteTimer = 0;
+  function runSite() {
+    siteTimer = 0;
+    const list = current().filter(o => o.kind === 'recolor' || o.kind === 'font');
+    if (!list.length) return;
+    const faces = list.filter(o => o.kind === 'font' && o.src).map(o => '@font-face{font-family:"' + o.to + '";src:url("' + o.src + '");font-display:swap}').join('\n');
+    let face = document.getElementById('__replicator_fonts');
+    if (faces && !face) { face = document.createElement('style'); face.id = '__replicator_fonts'; document.documentElement.append(face); }
+    if (face && face.textContent !== faces) face.textContent = faces;
+    const stamp = list.map(o => o.id).join();
+    for (const sheet of document.styleSheets) {
+      const owner = sheet.ownerNode;
+      if (owner && owner.id && owner.id.startsWith('__replicator')) continue;
+      try {
+        const mark = sheet.cssRules.length + '|' + stamp;
+        if (sheetSeen.get(sheet) !== mark) { fixRules(sheet.cssRules, list); sheetSeen.set(sheet, mark); }
+      } catch (_) { sheetSeen.delete(sheet); }
+    }
+    document.querySelectorAll('[style]').forEach(el => fixStyle(el.style, list));
+    const colors = new Map(list.filter(o => o.kind === 'recolor').map(o => [o.from, o.to]));
+    if (!colors.size || !document.body) return;
+    let left = 4000;
+    for (const el of document.querySelectorAll('body, body *')) {
+      if (--left < 0) break;
+      const cs = getComputedStyle(el);
+      for (const p of ['color', 'background-color', 'border-top-color', 'fill', 'stroke']) {
+        const c = parseColor(cs.getPropertyValue(p));
+        if (c && c.a > 0 && colors.has(c.hex) && (p !== 'border-top-color' || parseFloat(cs.borderTopWidth) > 0))
+          el.style.setProperty(p, withAlpha(colors.get(c.hex), c.a), 'important');
+      }
+    }
+  }
+  function setMeta(name, value) {
+    let m = document.head && document.head.querySelector('meta[name="' + name + '"]');
+    if (!m && document.head) { m = document.createElement('meta'); m.name = name; document.head.append(m); }
+    if (m && m.content !== value) m.content = value;
+  }
+  function setIcon(href) {
+    if (!document.head) return;
+    const all = [...document.head.querySelectorAll('link[rel~="icon"]')];
+    if (!all.length) { const l = document.createElement('link'); l.rel = 'icon'; document.head.append(l); all.push(l); }
+    all.forEach(l => { if (l.getAttribute('href') !== href) l.setAttribute('href', href); });
+  }
   function applyDom() {
+    if (!siteTimer && current().some(o => o.kind === 'recolor' || o.kind === 'font')) siteTimer = setTimeout(runSite, 120);
     for (const o of current()) {
-      if (o.kind === '3d') continue;
+      if (o.kind === '3d' || o.kind === 'recolor' || o.kind === 'font') continue;
+      if (o.kind === 'meta') { setMeta(o.name, o.value); continue; }
+      if (o.kind === 'favicon') { setIcon(o.value); continue; }
       if (o.kind === 'title') { if (document.title !== o.value) document.title = o.value; continue; }
       const el = pick(o.sel);
       if (!el) continue;
@@ -76,12 +171,13 @@ CONTROL_RUNTIME_JS = r"""
   function watch() {
     new MutationObserver(schedule).observe(document, {subtree: true, childList: true, characterData: true});
     document.addEventListener('DOMContentLoaded', applyDom);
+    addEventListener('load', schedule);
     if (document.readyState !== 'loading') applyDom();
   }
 
   // ------------------------------------------------------------ Three.js scenes
   const scenes = [], cache = new Map(), views = new Map(), images = new Map();
-  let camera = null, liveOp = null;
+  let camera = null, liveOp = null, lastTarget = null;
   function wrapRenderer(r) {
     if (r.__replicatorWrapped) return;
     r.__replicatorWrapped = true;
@@ -90,6 +186,8 @@ CONTROL_RUNTIME_JS = r"""
       if (scene && scene.isScene && !scenes.includes(scene)) scenes.push(scene);
       if (cam && cam.isPerspectiveCamera && (!camera || scene === scenes[0])) camera = cam;
       if (scene && scene.isScene && cam) views.set(scene, {camera: cam, renderer: this, at: performance.now()});
+      const target = this.getRenderTarget && this.getRenderTarget();
+      if (target && target.texture) lastTarget = target.texture;
       apply3d();
       return render.apply(this, arguments);
     };
@@ -156,6 +254,165 @@ CONTROL_RUNTIME_JS = r"""
     else if (now && now.isColor) now.set(value);
     else if (now && now.fromArray && Array.isArray(value)) now.fromArray(value);
   }
+  // ------------------------------------------------------------ show an image or text on any 3D object
+  const ownerOf = (o, key) => {
+    for (let p = o && Object.getPrototypeOf(o); p; p = Object.getPrototypeOf(p))
+      if (Object.prototype.hasOwnProperty.call(p, key)) return p.constructor;
+    return null;
+  };
+  function threeClasses() {  // Three.js is bundled away, so its classes are found through live objects
+    const out = {Texture: ownerOf(lastTarget, 'transformUv')};
+    const walk = n => {
+      if (n.isMesh && !out.Mesh) out.Mesh = ownerOf(n, 'updateMorphTargets');
+      const g = n.geometry;
+      if (g && !out.Geometry) out.Geometry = ownerOf(g, 'setAttribute');
+      const a = g && g.attributes && g.attributes.position;
+      if (a && !a.isInterleavedBufferAttribute && !out.Attribute) out.Attribute = ownerOf(a, 'setXYZ');
+      for (const m of materials(n)) for (const s of slotsOf(m)) {
+        const t = slotTexture(m, s);
+        if (t && !out.Texture) out.Texture = ownerOf(t, 'transformUv');
+      }
+      (n.children || []).forEach(walk);
+    };
+    scenes.forEach(walk);
+    return out;
+  }
+  const SKIN_F = ['uniform sampler2D uRepMap;', 'uniform float uRepOpacity;', 'varying vec2 vRepUv;', 'void main() {',
+    '  vec4 c = texture2D(uRepMap, vRepUv);', '  if (c.a < 0.01) discard;', '  gl_FragColor = vec4(c.rgb, c.a * uRepOpacity);', '}'].join('\n');
+  const SKIN_V = ['varying vec2 vRepUv;', 'void main() {', '  vRepUv = uv;', '  vec4 p = vec4(position, 1.0);',
+    '#ifdef USE_INSTANCING', '  p = instanceMatrix * p;', '#endif', '  gl_Position = projectionMatrix * modelViewMatrix * p;', '}'].join('\n');
+  const SKIN_RAW = ['precision highp float;', 'attribute vec3 position;', 'attribute vec2 uv;', 'uniform mat4 modelViewMatrix;',
+    'uniform mat4 projectionMatrix;', SKIN_V].join('\n');
+  function injectUv(src) {
+    const i = src.lastIndexOf('}');
+    return 'varying vec2 vRepUv;\n' + src.slice(0, i) + '  vRepUv = uv;\n' + src.slice(i);
+  }
+  function skinMaterial(base, tex, plain, shared) {
+    const m = base.clone();
+    if (m.isShaderMaterial) {
+      const raw = m.isRawShaderMaterial;
+      m.uniforms = {...m.uniforms, ...shared};
+      m.vertexShader = raw ? SKIN_RAW : plain || m.glslVersion ? SKIN_V : injectUv(m.vertexShader);
+      m.fragmentShader = (raw ? 'precision highp float;\n' : '') + SKIN_F;
+      m.glslVersion = null;
+    } else {
+      m.onBeforeCompile = s => {
+        Object.assign(s.uniforms, shared);
+        s.vertexShader = plain ? SKIN_V : injectUv(s.vertexShader);
+        s.fragmentShader = SKIN_F;
+      };
+      m.customProgramCacheKey = () => 'replicator-skin-' + plain;
+    }
+    Object.assign(m, {transparent: true, opacity: 1, alphaTest: 0, side: 2, wireframe: false, visible: true,
+                      colorWrite: true, toneMapped: false, needsUpdate: true});
+    return m;
+  }
+  function paintSkin(sp) {
+    let img = null;
+    if (sp.type === 'image') {
+      img = images.get(sp.src);
+      if (!img) { img = new Image(); img.src = sp.src; images.set(sp.src, img); }
+      if (!img.complete || !img.naturalWidth) return null;
+    }
+    const W = sp.aspect >= 1 ? 1024 : Math.max(64, Math.round(1024 * sp.aspect));
+    const H = sp.aspect >= 1 ? Math.max(64, Math.round(1024 / sp.aspect)) : 1024;
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const x = c.getContext('2d');
+    if (sp.bg) { x.fillStyle = sp.bg; x.fillRect(0, 0, W, H); }
+    if (img) {
+      const k = Math.min(W / img.naturalWidth, H / img.naturalHeight), w = img.naturalWidth * k, h = img.naturalHeight * k;
+      x.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
+      return c;
+    }
+    const N = (window.__replicator_text || {}).nativeCanvas || x;
+    const lines = String(sp.text || '').split('\n'), family = getComputedStyle(document.body).fontFamily || 'sans-serif';
+    x.font = '700 100px ' + family;
+    const widest = Math.max(1, ...lines.map(l => N.measureText.call(x, l).width));
+    const size = Math.max(8, Math.min(100 * W * 0.92 / widest, H * 0.86 / lines.length / 1.15));
+    x.font = '700 ' + size + 'px ' + family;
+    x.fillStyle = sp.color || '#ffffff';
+    x.textAlign = 'center';
+    x.textBaseline = 'middle';
+    lines.forEach((l, i) => N.fillText.call(x, l, W / 2, H / 2 + (i - (lines.length - 1) / 2) * size * 1.15));
+    return c;
+  }
+  function firstMaterial(node) {
+    let found = null;
+    const walk = n => { if (!found) found = materials(n)[0] || null; if (!found) (n.children || []).forEach(walk); };
+    walk(node);
+    if (!found) scenes.forEach(walk);
+    return found;
+  }
+  function buildSkin(node, s) {
+    const sp = s.spec, canvas = paintSkin(sp);
+    if (!canvas) return;
+    const k = threeClasses(), base = firstMaterial(node);
+    if (!k.Texture || !base) { s.failed = true; return; }
+    const tex = new k.Texture(canvas);
+    const old = materials(node).map(m => slotsOf(m).map(x => slotTexture(m, x))[0]).find(Boolean);
+    tex.flipY = sp.mode === 'surface' && old ? old.flipY : true;
+    tex.needsUpdate = true;
+    s.shared = {uRepMap: {value: tex}, uRepOpacity: {value: 1}};
+    if (sp.mode === 'surface') {
+      const made = materials(node).map(m => skinMaterial(m, tex, false, s.shared));
+      s.material = Array.isArray(node.material) ? made : made[0];
+    } else {
+      if (!k.Mesh || !k.Geometry || !k.Attribute || !node.parent) { s.failed = true; return; }
+      const {min, max, axes: [a, b, c], flipU} = sp, mid = (min[c] + max[c]) / 2, pos = [], uv = [];
+      for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const p = [];
+        p[a] = i ? max[a] : min[a]; p[b] = j ? max[b] : min[b]; p[c] = mid;
+        pos.push(...p);
+        uv.push(flipU ? 1 - i : i, j);
+      }
+      const g = new k.Geometry();
+      g.setAttribute('position', new k.Attribute(new Float32Array(pos), 3));
+      g.setAttribute('uv', new k.Attribute(new Float32Array(uv), 2));
+      g.setIndex([0, 1, 2, 2, 1, 3]);
+      s.plane = new k.Mesh(g, skinMaterial(base, tex, true, s.shared));
+      s.plane.name = '__replicator_replacement';
+      s.plane.frustumCulled = false;
+      s.plane.renderOrder = node.renderOrder || 0;
+      s.plane.__repOwner = node;
+      node.parent.add(s.plane);
+    }
+    s.ready = true;
+  }
+  const sameSkin = (a, b) => Object.keys({...a, ...b}).every(k => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  function applySkin(node, v) {
+    let s = node.__repSkin;
+    if (s && s.spec !== v.skin) {
+      if (sameSkin(s.spec, v.skin)) s.spec = v.skin;
+      else {
+        if (s.plane && s.plane.parent) s.plane.parent.remove(s.plane);
+        if (s.original) node.material = s.original;
+        s = null;
+      }
+    }
+    if (!s) s = node.__repSkin = {spec: v.skin};
+    if (s.failed) return;
+    if (!s.ready) {
+      try { buildSkin(node, s); } catch (err) { s.failed = true; console.warn('Replicator:', err); }
+      if (!s.ready) return;
+    }
+    s.shared.uRepOpacity.value = v.opacity === undefined ? 1 : v.opacity;
+    if (s.plane) {
+      s.plane.position.copy(node.position);
+      s.plane.quaternion.copy(node.quaternion);
+      s.plane.scale.copy(node.scale);
+      s.plane.visible = v.visible !== false;
+      node.visible = false;
+    } else if (node.material !== s.material) {
+      s.original = node.material;
+      node.material = s.material;
+    }
+  }
+  const shown = n => n.__repSkin && n.__repSkin.plane ? n.__repSkin.plane.visible : n.visible !== false;
+  function skinState(path) {
+    const n = resolve(path), s = n && n.__repSkin;
+    return !s ? null : s.failed ? 'failed' : s.ready ? 'ok' : 'wait';
+  }
   function apply3d() {
     for (const o of liveOp ? ops.concat(liveOp) : ops) {
       if (o.kind !== '3d' || (o.page && o.page !== page())) continue;
@@ -191,6 +448,7 @@ CONTROL_RUNTIME_JS = r"""
         if (v.uniforms && m.uniforms) for (const k of Object.keys(v.uniforms)) setUniform(m.uniforms[k], v.uniforms[k]);
         if (v.textures) for (const k of Object.keys(v.textures)) setTexture(m, k, v.textures[k]);
       }
+      if (v.skin) applySkin(node, v);
     }
   }
   function tree() {
@@ -199,8 +457,8 @@ CONTROL_RUNTIME_JS = r"""
       if (out.length >= 6000) return;
       const said = typeof node.text === 'string' && node.text.trim() ? '"' + node.text.trim().slice(0, 40) + '"' : '';
       out.push({path, depth, label: node.name || said || node.type || 'Object', type: node.type || '',
-                kids: (node.children || []).length, visible: node.visible !== false});
-      for (const c of node.children || []) walk(c, path + '/' + childKey(node, c), depth + 1);
+                kids: (node.children || []).filter(c => !c.__repOwner).length, visible: shown(node)});
+      for (const c of node.children || []) if (!c.__repOwner) walk(c, path + '/' + childKey(node, c), depth + 1);
     };
     scenes.forEach((s, i) => walk(s, String(i), 0));
     if (camera) out.unshift({path: 'camera', depth: 0, label: 'Camera', type: camera.type, kids: 0, visible: true});
@@ -221,7 +479,7 @@ CONTROL_RUNTIME_JS = r"""
         uniforms.push({name: k, type: 'vector', value: v.toArray().map(round)});
     }
     const pos = n.geometry && n.geometry.attributes && n.geometry.attributes.position;
-    return {visible: n.visible, position: n.position.toArray().map(round),
+    return {visible: shown(n), position: n.position.toArray().map(round),
             rotation: [n.rotation.x, n.rotation.y, n.rotation.z].map(r => round(r * 180 / Math.PI)),
             scale: n.scale.toArray().map(round), fov: n.isPerspectiveCamera ? n.fov : undefined,
             color: hexOf(color), emissive: m ? hexOf(m.emissive) : undefined,
@@ -273,7 +531,7 @@ CONTROL_RUNTIME_JS = r"""
         e.stopImmediatePropagation();
     }, {capture: true, passive: true});
   window.__replicator_control = {
-    page, watch, showCursor, applyNow: applyDom, tree, read3d, textures3d, texts3d, flash, resolve, pathOf,
+    page, watch, showCursor, parseColor, applyNow: applyDom, tree, read3d, textures3d, texts3d, flash, resolve, pathOf, skinState,
     views: () => views,
     preview(op) { liveOp = op; },
     get ops() { return ops; },
@@ -520,6 +778,7 @@ EDITOR_JS = r"""
       l = Math.min(l, sx); r = Math.max(r, sx); t = Math.min(t, sy); b = Math.max(b, sy);
     };
     const walk = o => {
+      if (o.__repSkin && o.__repSkin.plane) o = o.__repSkin.plane;
       if (o.visible === false || used >= 300) return;
       const g = o.geometry, q = g && bounds(g);
       if (q) {
@@ -558,11 +817,12 @@ EDITOR_JS = r"""
     }
     if (best === null) return;
     const verts = g.attributes.position ? g.attributes.position.count : 0;
-    if (verts && verts <= 6) {  // post-processing quads should not win a click
-      const r = rect3d(obj), c = view.renderer.domElement.getBoundingClientRect();
-      if ((r && r.width * r.height >= c.width * c.height * 0.9) || (mats[0] && mats[0].isShaderMaterial && obj.frustumCulled === false)) soft = true;
+    if (verts && verts <= 6 && typeof obj.text !== 'string') {  // full-screen effects should not win a click
+      const r = rect3d(obj), c = view.renderer.domElement.getBoundingClientRect(), custom = mats[0] && mats[0].isShaderMaterial;
+      const share = r ? r.width * r.height / (c.width * c.height) : 0;
+      if (share >= 0.9 || (custom && share >= 0.4) || (custom && obj.frustumCulled === false)) soft = true;
     }
-    hits.push({obj, t: best, soft});
+    hits.push({obj: obj.__repOwner || obj, t: best, soft});
   }
   function pick3d(x, y, stack) {
     const c = C(), hits = [], st = {budget: 3e6, seen: 0};
@@ -697,6 +957,7 @@ EDITOR_JS = r"""
       hits3d.slice(0, 4).map(hit => h('button', {onclick: () => select3d(hit.obj, hits3d)}, '3D: ' + name3d(hit.obj).slice(0, 18))),
       under.slice(0, 7).map(el => h('button', {class: el === sel ? 'on' : '', onclick: () => select(el, hits3d)}, label(el).slice(0, 22)))));
     const isRoot = sel === document.body || sel === document.documentElement;
+    if (!isRoot) out.push(replacePageBox());
     if (!isRoot) out.push(h('div', {class: 'row'},
       h('button', {'data-k': 'duplicate', onclick: () => { commit({kind: 'clone', sel: selector(sel)}); toast('Duplicated'); }}, 'Duplicate'),
       h('button', {class: 'bad', 'data-k': 'delete', onclick: () => {
@@ -734,6 +995,149 @@ EDITOR_JS = r"""
     out.push(h('h4', {}, 'HTML inside'), code, h('button', {class: 'wide', onclick: () => replaceOp('html', code.value)}, 'Apply HTML'));
     return out;
   }
+
+  // ------------------------------------------------------------ replacing things with an image or text
+  function shrinkImage(data) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const k = Math.min(1, 2048 / Math.max(img.naturalWidth, img.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(img.naturalWidth * k));
+        c.height = Math.max(1, Math.round(img.naturalHeight * k));
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL('image/webp', 0.92));
+      };
+      img.onerror = () => reject(new Error('That image could not be opened.'));
+      img.src = data;
+    });
+  }
+  function localBox(obj) {
+    const back = inv(obj.matrixWorld.elements), min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    let used = 0;
+    if (!back) return null;
+    const walk = o => {
+      if (used >= 300 || o.__repOwner) return;
+      const q = o.geometry && bounds(o.geometry);
+      if (q) {
+        used++;
+        for (const m of worldMatrices(o, 64)) {
+          const to = times(back, m);
+          for (let c = 0; c < 8; c++) {
+            const p = pt(to, c&1 ? q.max[0] : q.min[0], c&2 ? q.max[1] : q.min[1], c&4 ? q.max[2] : q.min[2]);
+            for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[k]); max[k] = Math.max(max[k], p[k]); }
+          }
+        }
+      }
+      (o.children || []).forEach(walk);
+    };
+    walk(obj);
+    return used ? {min, max} : null;
+  }
+  function skinShape(obj) {
+    const box = localBox(obj), view = viewOf(obj);
+    if (!box || !view) return null;
+    const m = obj.matrixWorld.elements, g = obj.geometry;
+    const size = [0, 1, 2].map(k => (box.max[k] - box.min[k]) * Math.hypot(m[k*4], m[k*4+1], m[k*4+2]));
+    const [a, b] = [0, 1, 2].sort((p, q) => size[q] - size[p]).slice(0, 2).sort();
+    const c = 3 - a - b, surface = obj.isMesh && g && g.attributes && g.attributes.uv && !g.isInstancedBufferGeometry && typeof obj.text !== 'string';
+    const aspect = Math.min(10, Math.max(0.1, (size[a] || 1e-6) / (size[b] || 1e-6)));
+    const face = dirOf(m, c === 2 ? 0 : c === 0 ? 1 : 0, c === 1 ? -1 : 0, c === 2 ? 1 : 0), cam = view.camera.matrixWorld.elements;
+    const toCam = [cam[12]-m[12], cam[13]-m[13], cam[14]-m[14]];
+    return {mode: surface ? 'surface' : 'plane', aspect, min: box.min, max: box.max, axes: [a, b, c], flipU: dot(face, toCam) < 0};
+  }
+  // Outlined 3D text is several stacked copies, which have to change together.
+  const twins = obj => typeof obj.text !== 'string' || !obj.text || !obj.parent ? [] :
+    obj.parent.children.filter(o => o !== obj && o.text === obj.text && !o.__repOwner);
+  function skin3d(path, content) {
+    const obj = C().resolve(path), shape = obj && skinShape(obj);
+    if (!shape) return toast('This object has no shape to put that on.', true);
+    for (const twin of twins(obj)) edit3d(C().pathOf(twin), {visible: false});
+    edit3d(path, {skin: {...shape, ...content}});
+    setTimeout(() => {
+      if (C().skinState(path) === 'failed') toast('This 3D object could not be replaced.', true);
+    }, 900);
+  }
+  async function imageOn3d(path, data) {
+    try { skin3d(path, {type: 'image', src: await shrinkImage(data)}); toast('Replaced'); }
+    catch (err) { toast(err.message, true); }
+  }
+  async function restore3d(path) {
+    const old = opOf(path), value = {...old.value}, obj = C().resolve(path);
+    delete value.skin;
+    for (const twin of obj ? twins(obj) : []) {
+      const p = C().pathOf(twin), had = opOf(p);
+      if (had) { const v = {...had.value}; delete v.visible; commit({kind: '3d', path: p, value: v}, o => o === had); }
+    }
+    commit({kind: '3d', path, value}, o => o.kind === '3d' && o.path === path && o.page === C().page());
+    await persist();
+    location.reload();
+  }
+  const pickButton = (title, key, onData) => h('label', {class: 'pick'}, title, h('input', {type: 'file', accept: 'image/*', 'data-k': key,
+    onchange: e => readImage(e.target.files[0]).then(onData).catch(err => toast(err.message, true))}));
+  function replace3dBox(path, obj) {
+    if (!localBox(obj)) return [];
+    const now = (opOf(path) || {value: {}}).value.skin, isText = now && now.type === 'text';
+    const text = h('textarea', {rows: 2, placeholder: 'Write the new text', value: isText ? now.text : '', 'data-k': 'skin-text'});
+    const color = h('input', {type: 'color', value: isText ? now.color : '#ffffff', 'data-k': 'skin-color'});
+    const bg = h('input', {type: 'color', value: isText && now.bg ? now.bg : '#000000', 'data-k': 'skin-bg'});
+    const clear = h('input', {type: 'checkbox', checked: !isText || !now.bg, 'data-k': 'skin-clear'});
+    const hasOwnText = typeof obj.text === 'string';
+    return [h('div', {class: 'swap'}, h('h4', {}, 'Replace this with'),
+      pickButton('Choose image', 'skin-image', data => imageOn3d(path, data)),
+      h('p', {class: 'hint'}, 'You can also drop an image on it, or paste one with Ctrl+V.'),
+      hasOwnText ? null : [text, h('div', {class: 'row'}, field('Text color', color), field('Background', bg)),
+        h('label', {class: 'check'}, clear, 'No background'),
+        h('button', {class: 'wide', 'data-k': 'skin-apply', onclick: () => {
+          if (!text.value.trim()) return toast('Write some text first', true);
+          skin3d(path, {type: 'text', text: text.value, color: color.value, bg: clear.checked ? null : bg.value});
+        }}, 'Use this text')],
+      now ? h('button', {class: 'wide', 'data-k': 'skin-restore', onclick: () => restore3d(path)}, 'Restore original') : null)];
+  }
+  function swapElement(markup) {
+    const s = selector(sel), op = commit({kind: 'insert', sel: s, value: markup});
+    commit({kind: 'remove', sel: s});
+    const made = document.querySelector('[data-rep-op="' + op.id + '"]');
+    if (made) select(made);
+    toast('Replaced');
+  }
+  function imageOnElement(data) {
+    if (sel === document.body || sel === document.documentElement) return toast('Select something on the page first', true);
+    if (sel.localName === 'img') { replaceOp('attr', data, {name: 'src'}); draw(); return toast('Replaced'); }
+    if (/url\(/.test(getComputedStyle(sel).backgroundImage)) {
+      styleOp('background-image', 'url("' + data + '")');
+      styleOp('background-size', 'contain');
+      styleOp('background-repeat', 'no-repeat');
+      styleOp('background-position', 'center');
+      return toast('Replaced');
+    }
+    const r = sel.getBoundingClientRect(), img = document.createElement('img');
+    img.src = data;
+    img.style.cssText = 'display:block;object-fit:contain;width:' + Math.round(r.width) + 'px;height:' + Math.round(r.height) + 'px';
+    swapElement(img.outerHTML);
+  }
+  function textOnElement(value) {
+    const r = sel.getBoundingClientRect(), box = document.createElement('div');
+    box.textContent = value;
+    box.style.cssText = 'display:flex;align-items:center;justify-content:center;text-align:center;width:' +
+      Math.round(r.width) + 'px;min-height:' + Math.round(r.height) + 'px';
+    swapElement(box.outerHTML);
+  }
+  function replacePageBox() {
+    const media = /^(img|video|canvas|svg|picture|iframe)$/.test(sel.localName), text = h('input', {placeholder: 'Write the new text', 'data-k': 'swap-text'});
+    return h('div', {class: 'swap'}, h('h4', {}, 'Replace this with'),
+      pickButton('Choose image', 'swap-image', imageOnElement),
+      media ? h('div', {class: 'two'}, text, h('button', {'data-k': 'swap-apply', onclick: () => {
+        if (text.value.trim()) textOnElement(text.value); else toast('Write some text first', true);
+      }}, 'Use text')) : null,
+      h('p', {class: 'hint'}, 'You can also drop an image on it, or paste one with Ctrl+V.'));
+  }
+  function useImage(data) {
+    if (node3d && node3d !== 'camera') imageOn3d(node3d, data);
+    else if (sel) imageOnElement(data);
+    else toast('Click what you want to replace first', true);
+  }
+  const imageFile = list => [...(list || [])].find(f => f.type.startsWith('image/'));
 
   const opOf = path => C().ops.find(o => o.kind === '3d' && o.path === path && o.page === C().page());
   function vector(title, key, v, path) {
@@ -776,7 +1180,7 @@ EDITOR_JS = r"""
     const thumb = h('canvas', {class: 'thumb', width: 44, height: 44});
     if (t.image) try { thumb.getContext('2d').drawImage(t.image, 0, 0, 44, 44); } catch (_) {}
     const control = t.swap ? filePicker(data => edit3d(path, {textures: nested(path, 'textures', t.slot, data)}))
-      : h('span', {class: 'hint'}, 'Packed or generated. Use Replace Images in the Replicator menu.');
+      : h('span', {class: 'hint'}, 'Packed or generated. Use Replace this with, above.');
     return h('div', {class: 'tex'}, thumb, h('div', {class: 'f'}, h('span', {}, name), control));
   }
   function uniformRow(path, u) {
@@ -812,9 +1216,13 @@ EDITOR_JS = r"""
       if (hits3d.length > 1 || under.length) out.push(h('div', {class: 'chips'},
         hits3d.slice(0, 7).map(hit => h('button', {class: hit.obj === obj ? 'on' : '', onclick: () => select3d(hit.obj, hits3d)}, name3d(hit.obj).slice(0, 22))),
         under[0] ? h('button', {onclick: () => select(under[0])}, 'HTML: ' + label(under[0]).slice(0, 16)) : null));
+      if (node3d !== 'camera') out.push(...replace3dBox(node3d, obj));
       const words = c.texts3d(node3d);
       if (words.own !== null) out.push(field('Text', h('textarea', {value: (opOf(node3d) || {value: {}}).value.text ?? words.own, rows: 2, 'data-k': 'text3d',
-        onchange: e => edit3d(node3d, {text: e.target.value})})));
+        onchange: e => {
+          for (const twin of twins(obj)) edit3d(c.pathOf(twin), {text: e.target.value});
+          edit3d(node3d, {text: e.target.value});
+        }})));
       if (words.drawn.length) out.push(h('div', {class: 'f'}, h('span', {}, 'Text on this object'), words.drawn.slice(0, 30).map(textRow)));
       out.push(h('label', {class: 'check'}, h('input', {type: 'checkbox', checked: v.visible, 'data-k': 'visible',
         onchange: e => edit3d(node3d, {visible: e.target.checked})}), 'Visible'));
@@ -844,6 +1252,81 @@ EDITOR_JS = r"""
   }
 
   // ------------------------------------------------------------ the tree, like the Elements panel
+  // ------------------------------------------------------------ changes for the whole site
+  const siteOp = (kind, key) => o => o.kind === kind && !o.page && (!key || o.from === key || o.name === key);
+  function scanSite() {
+    const colors = new Map(), fonts = new Map(), c = C();
+    const add = (value, n) => {
+      const p = c.parseColor(value);
+      if (p && p.a > 0.05) colors.set(p.hex, (colors.get(p.hex) || 0) + n);
+    };
+    for (const el of [document.body, ...[...document.body.querySelectorAll('*')].slice(0, 3000)]) {
+      if (skipEl(el)) continue;
+      const cs = getComputedStyle(el), hasText = !!ownText(el);
+      if (hasText) add(cs.color, 2);
+      add(cs.backgroundColor, 1);
+      if (parseFloat(cs.borderTopWidth) > 0) add(cs.borderTopColor, 1);
+      if (hasText) {
+        const f = cs.fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '');
+        if (f) fonts.set(f, (fonts.get(f) || 0) + 1);
+      }
+    }
+    const top = m => [...m].sort((a, b) => b[1] - a[1]).slice(0, 14).map(x => x[0]);
+    return {colors: top(colors), fonts: top(fonts).slice(0, 6)};
+  }
+  async function saveAndReload() { await persist(); location.reload(); }
+  function setColor(from, to) {
+    const had = C().ops.some(siteOp('recolor', from));
+    commit({kind: 'recolor', page: null, from, to}, siteOp('recolor', from));
+    if (had) saveAndReload();
+    else { C().applyNow(); toast('Color changed on the whole site'); }
+  }
+  function setFont(from, to, src) {
+    if (!to.trim()) return;
+    commit({kind: 'font', page: null, from, to: to.trim(), src}, siteOp('font', from));
+    saveAndReload();
+  }
+  function siteTab() {
+    const c = C(), out = [], scan = scanSite(), ops = c.ops;
+    const from = h('input', {placeholder: 'Text to find', 'data-k': 'all-from'}), to = h('input', {placeholder: 'New text', 'data-k': 'all-to'});
+    out.push(h('div', {class: 'swap'}, h('h4', {}, 'Replace text everywhere'), from, to,
+      h('button', {class: 'wide', 'data-k': 'all-apply', onclick: () => {
+        if (from.value) saveText(from.value, to.value); else toast('Write the text to find', true);
+      }}, 'Replace on every page')));
+    const changed = ops.filter(o => o.kind === 'recolor' && !o.page);
+    const shownColors = [...changed.map(o => ({from: o.from, now: o.to})),
+      ...scan.colors.filter(x => !changed.some(o => o.to === x || o.from === x)).map(x => ({from: x, now: x}))];
+    out.push(h('h4', {}, 'Colors'), h('div', {class: 'swatches'}, shownColors.map(x =>
+      h('input', {type: 'color', value: x.now, title: x.from, 'data-color': x.from, onchange: e => setColor(x.from, e.target.value)}))));
+    out.push(h('p', {class: 'hint'}, 'Click a color to change it everywhere on the site.'));
+    const fontOps = ops.filter(o => o.kind === 'font' && !o.page);
+    const fontRows = [...fontOps.map(o => ({from: o.from, now: o.to})),
+      ...scan.fonts.filter(f => !fontOps.some(o => o.to === f || o.from === f)).map(f => ({from: f, now: f}))];
+    out.push(h('h4', {}, 'Fonts'), fontRows.map((x, i) => h('div', {class: 'two'},
+      h('input', {value: x.now, title: x.from, 'data-font': x.from, onchange: e => setFont(x.from, e.target.value)}),
+      h('label', {class: 'small'}, 'File', h('input', {type: 'file', accept: '.woff2,.woff,.ttf,.otf', onchange: e =>
+        readImage(e.target.files[0]).then(data => setFont(x.from, 'Replicator Font ' + (i + 1), data)).catch(err => toast(err.message, true))})))));
+    const meta = document.querySelector('meta[name="description"]');
+    out.push(h('h4', {}, 'Search and sharing'),
+      field('Page title', h('input', {value: document.title, 'data-k': 'title', onchange: e =>
+        commit({kind: 'title', value: e.target.value}, o => o.kind === 'title' && o.page === c.page())})),
+      field('Description', h('textarea', {rows: 2, value: meta ? meta.content : '', 'data-k': 'description', onchange: e =>
+        commit({kind: 'meta', page: null, name: 'description', value: e.target.value}, siteOp('meta', 'description'))})),
+      h('div', {class: 'f'}, h('span', {}, 'Tab icon'), pickButton('Choose icon', 'favicon', data =>
+        { commit({kind: 'favicon', page: null, value: data}, siteOp('favicon')); toast('Icon changed'); })));
+    const pics = [...document.images].filter(i => !isUi(i) && i.getBoundingClientRect().width > 1).slice(0, 40);
+    if (pics.length) out.push(h('h4', {}, 'Images on this page (' + pics.length + ')'), h('div', {class: 'pics'}, pics.map(img =>
+      h('button', {title: img.alt || img.currentSrc, onclick: () => { img.scrollIntoView({block: 'center'}); under = []; select(img); }},
+        h('img', {src: img.currentSrc || img.src, alt: ''})))));
+    const links = [...document.querySelectorAll('a[href]')].filter(a => !isUi(a)).slice(0, 50);
+    if (links.length) out.push(h('h4', {}, 'Links on this page (' + links.length + ')'), links.map(a => field((a.textContent.trim() || a.getAttribute('aria-label') || 'Link').slice(0, 40),
+      h('input', {value: a.getAttribute('href'), onchange: e => {
+        const s = selector(a);
+        commit({kind: 'attr', sel: s, name: 'href', value: e.target.value}, o => o.kind === 'attr' && o.sel === s && o.name === 'href' && o.page === c.page());
+      }}))));
+    return out;
+  }
+
   function row(o) {
     return h('button', {class: o.on ? 'on' : '', style: 'padding-left:' + (4 + Math.min(o.depth, 12) * 11) + 'px',
                         'data-path': o.path, onclick: o.pick, onmouseenter: o.enter, onmouseleave: o.leave},
@@ -911,9 +1394,10 @@ EDITOR_JS = r"""
     search.placeholder = tab === 'page' ? 'Search tags and text...' : 'Search 3D objects and text...';
     if (search.value !== filterText) search.value = filterText;
     const keep = list.scrollTop;
-    list.replaceChildren(...(tab === 'page' ? domRows() : sceneRows()));
+    root.querySelector('.pane').style.display = tab === 'site' ? 'none' : '';
+    list.replaceChildren(...(tab === 'page' ? domRows() : tab === '3d' ? sceneRows() : []));
     list.scrollTop = keep;
-    body.replaceChildren(...(tab === 'page' ? pageTab() : sceneTab()).flat());
+    body.replaceChildren(...(tab === 'page' ? pageTab() : tab === '3d' ? sceneTab() : siteTab()).flat(2).filter(Boolean));
     body.scrollTop = scroll;
     if (focused) { const n = body.querySelector('[data-k="' + focused + '"]'); if (n) n.focus(); }
     if (reveal) {
@@ -936,13 +1420,17 @@ EDITOR_JS = r"""
       .panel{position:fixed;top:0;bottom:0;width:360px;z-index:2147483646;background:#0b0d12;color:#e8ebf0;display:flex;flex-direction:column;box-shadow:0 0 24px #0008}
       .right{right:0}.left{left:0}.bar{display:flex;gap:5px;padding:8px;border-bottom:1px solid #2a303c;flex-wrap:wrap}
       .body,.tree{overscroll-behavior:contain}
+      .swap{display:flex;flex-direction:column;gap:6px;padding:9px;border:1px solid #3a4a12;border-radius:7px;background:#151a10}.swap h4{margin:0}
+      .swatches{display:grid;grid-template-columns:repeat(7,1fr);gap:5px}.small{display:grid;place-items:center;background:#1a1e27;border:1px solid #2a303c;border-radius:6px;padding:0 9px;cursor:pointer}.small input{display:none}
+      .pics{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}.pics button{padding:2px;height:62px}.pics img{width:100%;height:100%;object-fit:contain}
+      .pick{display:block;text-align:center;font-weight:600;background:#c6f135;color:#0b0d12;border-radius:6px;padding:7px 8px;cursor:pointer}.pick:hover{background:#d8ff57}.pick input{display:none}
       .pane{flex:none;height:36vh;min-height:90px;max-height:75vh;resize:vertical;overflow:hidden;display:flex;flex-direction:column;gap:5px;padding:8px;border-bottom:1px solid #2a303c;background:#12151c}
       .body{flex:1;min-height:0;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
       button{background:#1a1e27;color:#e8ebf0;border:1px solid #2a303c;border-radius:6px;padding:6px 8px;cursor:pointer}
       button:hover{background:#2a303c}button.on{background:#c6f135;border-color:#c6f135;color:#0b0d12}.bad{background:#3a1b19;border-color:#3a1b19;color:#ff6b5e}
       input,textarea,select{width:100%;min-width:0;background:#1a1e27;color:#e8ebf0;border:1px solid #3a4250;border-radius:5px;padding:5px}
       input[type=color]{padding:1px;height:27px}input[type=checkbox]{width:auto}input[type=range]{padding:0;accent-color:#c6f135}textarea{resize:vertical;font-family:Consolas,monospace}
-      .f{display:grid;gap:3px}.f>span,.hint{color:#8b94a5}.hint{margin:0}.two{display:grid;grid-template-columns:44px 1fr;gap:5px}.two:has(>button){grid-template-columns:1fr auto}
+      .f{display:grid;gap:3px}.f>span,.hint{color:#8b94a5}.hint{margin:0}.two{display:grid;grid-template-columns:44px 1fr;gap:5px}.two:has(>button),.two:has(>.small){grid-template-columns:1fr auto}
       .three{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}.row{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:5px}
       .crumb{display:flex;justify-content:space-between;align-items:center;gap:8px}.crumb b{overflow-wrap:anywhere;color:#c6f135}.btns{display:flex;gap:4px;flex:none}
       .chips{display:flex;flex-wrap:wrap;gap:4px}.chips button{padding:3px 6px;font-size:11px}h4{margin:6px 0 0;color:#e8ebf0;font-weight:700}
@@ -967,6 +1455,7 @@ EDITOR_JS = r"""
       h('div', {class: 'bar'},
         h('button', {'data-tab': 'page', onclick: () => { tab = 'page'; filterText = ''; reveal = true; draw(); }}, 'Page'),
         h('button', {'data-tab': '3d', onclick: () => { tab = '3d'; filterText = ''; reveal = true; draw(); }}, '3D'),
+        h('button', {'data-tab': 'site', onclick: () => { tab = 'site'; filterText = ''; remember(true); draw(); }}, 'Site'),
         h('button', {'data-k': 'interact', onclick: () => { interact = !interact; pointer(); draw(); }}, ''),
         h('button', {onclick: () => { side = side === 'right' ? 'left' : 'right'; remember(true); draw(); }}, '⇄'),
         h('button', {'data-k': 'undo', onclick: () => jump(past, future)}, 'Undo'),
@@ -1019,7 +1508,7 @@ EDITOR_JS = r"""
       hoverQueued = false;
       if (!active || interact || drag || drag3d) return;
       const seen = lookAt(mouseX, mouseY);
-      hover3d = seen.use3d ? seen.hits[0].obj : null;
+      hover3d = seen.use3d && !seen.hits[0].soft ? seen.hits[0].obj : null;
       hover = seen.under[0] || null;
     }, 45);
   }
@@ -1112,6 +1601,33 @@ EDITOR_JS = r"""
   addEventListener('keydown', e => {
     if (e.altKey && (e.key === 'e' || e.key === 'E')) { e.preventDefault(); active ? close() : open(); }
     else if (active && e.key === 'Escape') { sel = null; node3d = null; hits3d = []; remember(true); draw(); }
+  }, true);
+  addEventListener('dragover', e => {
+    if (!active || ![...e.dataTransfer.types].includes('Files')) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    mouseX = e.clientX; mouseY = e.clientY;
+    queueHover();
+  }, true);
+  addEventListener('drop', e => {
+    if (!active || ![...e.dataTransfer.types].includes('Files')) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const file = imageFile(e.dataTransfer.files);
+    if (!file) return toast('Drop an image file', true);
+    if (!e.composedPath().includes(host)) {
+      const seen = lookAt(e.clientX, e.clientY);
+      under = seen.under;
+      if (seen.use3d) select3d(seen.hits[0].obj, seen.hits);
+      else if (under[0]) select(under[0], seen.hits);
+    }
+    readImage(file).then(useImage).catch(err => toast(err.message, true));
+  }, true);
+  addEventListener('paste', e => {
+    if (!active) return;
+    const file = imageFile(e.clipboardData && e.clipboardData.files);
+    if (!file) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    readImage(file).then(useImage).catch(err => toast(err.message, true));
   }, true);
   window.__replicator_editor = {open, close};
   if (saved.open) {

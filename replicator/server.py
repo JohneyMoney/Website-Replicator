@@ -70,6 +70,11 @@ BOOT_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Loading o
   }
   await navigator.serviceWorker.register('__SW__', { scope: '/' });
   await navigator.serviceWorker.ready;
+  if (new URLSearchParams(location.search).get('edit')) {
+    let s = {};
+    try { s = JSON.parse(sessionStorage.getItem('__replicator_editor') || '{}'); } catch (_) {}
+    sessionStorage.setItem('__replicator_editor', JSON.stringify({...s, open: true}));
+  }
   location.replace(to);
 })().catch(e => {
   // Same-origin assets still work without the SW; only cross-origin (CDN) requests need it.

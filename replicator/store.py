@@ -46,7 +46,21 @@ CREATE INDEX IF NOT EXISTS ix_url      ON responses(method, url);
 CREATE INDEX IF NOT EXISTS ix_path     ON responses(method, origin, path);
 CREATE INDEX IF NOT EXISTS ix_pathq    ON responses(method, pathq);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, response_id INTEGER NOT NULL, url TEXT, body BLOB, changed_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_history ON history(response_id, id);
+CREATE TABLE IF NOT EXISTS history_files(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, value BLOB, changed_at REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS keep_history BEFORE UPDATE OF body ON responses WHEN OLD.body IS NOT NEW.body BEGIN
+    INSERT INTO history(response_id, url, body, changed_at)
+        VALUES(OLD.id, OLD.url, OLD.body, (julianday('now') - 2440587.5) * 86400.0);
+    DELETE FROM history WHERE response_id = OLD.id AND id NOT IN
+        (SELECT id FROM history WHERE response_id = OLD.id ORDER BY id DESC LIMIT 20);
+END;
 """
+
+HISTORY_FILES = {"page_edits.json": "visual edits", "text_rules.json": "text edits", "overrides.css": "custom CSS",
+                 "overrides.js": "custom JS", "blocked_urls.json": "blocked URLs"}
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -666,10 +680,13 @@ class Archive:
         """Save persistent user overrides into the archive directory."""
         with self._lock:
             if css is not None:
+                self._remember_file("overrides.css")
                 _write(self.dir / "overrides.css", css.encode("utf-8"))
             if js is not None:
+                self._remember_file("overrides.js")
                 _write(self.dir / "overrides.js", js.encode("utf-8"))
             if blocked is not None:
+                self._remember_file("blocked_urls.json")
                 cleaned = [b.strip() for b in blocked if b and b.strip()]
                 _write(self.dir / "blocked_urls.json", json.dumps(cleaned, indent=2).encode("utf-8"))
 
@@ -719,6 +736,97 @@ class Archive:
                 return True
         return False
 
+    # -------------------------------------------------------------- history
+    def _remember_file(self, name: str) -> None:
+        """Keep the current version of a settings file before it is overwritten."""
+        path = _win_path(self.dir / name)
+        value = path.read_bytes() if path.exists() else None
+        conn = self.connect()
+        try:
+            last = conn.execute("SELECT value FROM history_files WHERE name=? ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+            if last is None or last["value"] != value:
+                conn.execute("INSERT INTO history_files(name, value, changed_at) VALUES(?,?,?)",
+                             (name, sqlite3.Binary(value) if value is not None else None, time.time()))
+                conn.execute("DELETE FROM history_files WHERE name=? AND id NOT IN "
+                             "(SELECT id FROM history_files WHERE name=? ORDER BY id DESC LIMIT 30)", (name, name))
+                conn.commit()
+        finally:
+            conn.close()
+
+    def history_points(self, limit: int = 200) -> list[dict]:
+        """Changes grouped by moment, newest first. Going back to a point undoes it and everything after."""
+        conn = self.connect()
+        try:
+            rows = [(r["changed_at"], urlsplit(r["url"] or "").path.rsplit("/", 1)[-1] or (r["url"] or "page"))
+                    for r in conn.execute("SELECT changed_at, url FROM history")]
+            rows += [(r["changed_at"], HISTORY_FILES.get(r["name"], r["name"]))
+                     for r in conn.execute("SELECT changed_at, name FROM history_files")]
+        finally:
+            conn.close()
+        points: list[dict] = []
+        for at, name in sorted(rows):
+            if points and at - points[-1]["last"] <= 3:
+                points[-1]["last"] = at
+                if name not in points[-1]["names"]:
+                    points[-1]["names"].append(name)
+            else:
+                points.append({"at": at, "last": at, "names": [name]})
+        return points[::-1][:limit]
+
+    def restore_point(self, at: float) -> int:
+        at -= 0.002
+        count = 0
+        conn = self.connect()
+        try:
+            with self._lock:
+                old = conn.execute("SELECT h.response_id, h.url, h.body FROM history h JOIN "
+                                   "(SELECT response_id, MIN(id) AS first FROM history WHERE changed_at >= ? "
+                                   "GROUP BY response_id) f ON h.id = f.first", (at,)).fetchall()
+                files = conn.execute("SELECT h.name, h.value FROM history_files h JOIN "
+                                     "(SELECT name, MIN(id) AS first FROM history_files WHERE changed_at >= ? "
+                                     "GROUP BY name) f ON h.id = f.first", (at,)).fetchall()
+                for r in old:
+                    body = r["body"] or b""
+                    conn.execute("UPDATE responses SET body=?, body_size=? WHERE id=?",
+                                 (r["body"], len(body), r["response_id"]))
+                    path = self.exported_path_for(r["url"])
+                    if path is not None:
+                        _write(path, body)
+                    count += 1
+                conn.commit()
+        finally:
+            conn.close()
+        for r in files:
+            self._remember_file(r["name"])
+            path = _win_path(self.dir / r["name"])
+            if r["value"] is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write(self.dir / r["name"], bytes(r["value"]))
+            count += 1
+        self._text_cache = {}
+        return count
+
+    def duplicate(self, new_name: str) -> "Archive":
+        import shutil
+        target = self.dir.parent / new_name
+        if target.exists():
+            raise FileExistsError(f"'{new_name}' already exists.")
+        conn = self.connect()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+        try:
+            shutil.copytree(_win_path(self.dir), _win_path(target),
+                            ignore=shutil.ignore_patterns("archive.db-shm", "archive.db-wal"))
+        except Exception:
+            shutil.rmtree(_win_path(target), ignore_errors=True)
+            raise
+        copy = Archive(target)
+        copy.write_launcher()
+        return copy
+
     # --------------------------------------------------------- visual edits
     def get_page_edits(self) -> list[dict]:
         """Edits made in the visual editor, applied in order when a page loads."""
@@ -735,6 +843,7 @@ class Archive:
         if not isinstance(ops, list) or not all(isinstance(o, dict) and o.get("kind") for o in ops):
             raise ValueError("Invalid edit list")
         with self._lock:
+            self._remember_file("page_edits.json")
             _write(self.dir / "page_edits.json", json.dumps(ops, ensure_ascii=False).encode("utf-8"))
 
     def get_text_rules(self) -> list[dict]:
@@ -759,6 +868,7 @@ class Archive:
             rules = [r for r in rules if r["from"] not in originals]
             if replace_text not in originals:
                 rules.extend({"from": o, "to": replace_text} for o in originals)
+            self._remember_file("text_rules.json")
             _write(self.dir / "text_rules.json", json.dumps(rules, ensure_ascii=False, indent=2).encode("utf-8"))
         self._text_cache = {}
         return {"from": original, "rules": rules, "source_files": self._text_rule_files(original),

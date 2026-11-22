@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
 import traceback
 import webbrowser
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from replicator import theme
 from replicator.store import Archive, default_root, list_archives
@@ -197,17 +198,20 @@ class App(tk.Tk):
         ttk.Button(rail, text="▶   Play Offline", style="Accent.TButton", command=self.play_offline).grid(
             row=0, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 3))
         line[0] = 1
-        buttons(("Chromium", self.play_exact), ("Stop server", self.stop_server))
+        buttons(("Edit visually", self.edit_visually), ("Check site", self.check_site),
+                ("Chromium", self.play_exact), ("Stop server", self.stop_server))
         section("EDIT")
-        buttons(("Edit files", self.edit_files), ("Overrides", self.open_overrides), ("Sync to DB", self.sync_files))
+        buttons(("History", self.open_history), ("Edit files", self.edit_files), ("Overrides", self.open_overrides), ("Sync to DB", self.sync_files))
         section("EXPORT")
         buttons(("Single HTML", self.export_single_html), ("Zip package", self.export_package),
                 ("Files to folder", self.export_files), ("HAR", self.export_har))
         section("MANAGE")
-        buttons(("Open folder", self.open_folder), ("Delete", self.delete_archive, "Danger.TButton"))
+        buttons(("Duplicate", self.duplicate_archive), ("Open folder", self.open_folder), ("Delete", self.delete_archive, "Danger.TButton"))
 
         self.menu = tk.Menu(self, tearoff=0)
-        for label, command in (("Play Offline", self.play_offline), ("Play in Chromium (exact)", self.play_exact),
+        for label, command in (("Play Offline", self.play_offline), ("Edit visually", self.edit_visually),
+                               ("Check site...", self.check_site), ("History...", self.open_history),
+                               ("Duplicate...", self.duplicate_archive), ("Play in Chromium (exact)", self.play_exact),
                                ("Edit files...", self.edit_files), ("Overrides & Mocks...", self.open_overrides),
                                ("Open folder", self.open_folder), ("Export single HTML...", self.export_single_html),
                                ("Export package (.zip)...", self.export_package)):
@@ -348,6 +352,20 @@ class App(tk.Tk):
     def _capture_done(self, name):
         self._set_busy(False)
         self.refresh_archives(select=name)
+        if name:
+            self._auto_check(name)
+
+    def _auto_check(self, name):
+        from replicator import health
+
+        def run():
+            try:
+                self.log("Checking that the copy works offline...")
+                self.log(health.summary(health.check_site(Archive(default_root() / name), self.log, max_pages=1)))
+            except Exception as e:
+                self.log(f"Check could not finish: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
 
     def stop_capture(self):
         if self.capture_stop:
@@ -355,7 +373,7 @@ class App(tk.Tk):
             self.log("Stopping after the current page...")
 
     # -------------------------------------------------------------- replay
-    def play_offline(self):
+    def play_offline(self, edit=False):
         from replicator.server import ReplayServer
         a = self.selected_archive()
         if not a:
@@ -371,7 +389,51 @@ class App(tk.Tk):
             self.servers[a.name] = srv
             self.refresh_archives()
         self.log(f"Opening {srv.launch_url}  (Chrome/Edge recommended; misses are logged here)")
-        webbrowser.open(srv.launch_url)
+        webbrowser.open(srv.launch_url + ("&edit=1" if edit else ""))
+
+    def edit_visually(self):
+        self.play_offline(edit=True)
+
+    def check_site(self):
+        from replicator.tools_ui import HealthDialog
+        a = self.selected_archive()
+        if a:
+            HealthDialog(self, a)
+
+    def open_history(self):
+        from replicator.tools_ui import HistoryDialog
+        a = self.selected_archive()
+        if a:
+            HistoryDialog(self, a)
+
+    def after_restore(self, archive):
+        srv = self.servers.pop(archive.name, None)
+        if srv:  # it may hold the old text edits in memory
+            srv.stop()
+        self.refresh_archives(select=archive.name)
+
+    def duplicate_archive(self):
+        a = self.selected_archive()
+        if not a:
+            return
+        name = simpledialog.askstring(APP_TITLE, "Name of the copy:", initialvalue=f"{a.name}-copy", parent=self)
+        name = (name or "").strip()
+        if not name:
+            return
+        if name != re.sub(r'[<>:"/\\|?*]', "", name).rstrip(". "):
+            messagebox.showerror(APP_TITLE, "That name has characters Windows does not allow.")
+            return
+
+        def run():
+            try:
+                self.log(f"Copying '{a.name}'...")
+                a.duplicate(name)
+                self.log(f"Saved copy '{name}'.")
+                self.after(0, lambda: self.refresh_archives(select=name))
+            except Exception as e:
+                self.log(f"Copy failed: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
 
     def play_exact(self):
         from replicator.replay import replay_exact_blocking

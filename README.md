@@ -30,11 +30,19 @@ python -m replicator html <archive> out.html
 
 In "Play Offline", open the **Replicator** button at the bottom right.
 
-- **Inspect and Edit** (Alt+E): works like the browser's inspector. Hover to see what is under the mouse and click to select it, also inside a Three.js 3D view. A searchable tree shows the page or the 3D scene, and the panel below edits the selection: text, style, links, images and HTML, or position, rotation, scale, color, opacity, textures, shader values and 3D text. Drag a selection to move it, Shift+drag rotates a 3D object. Includes undo, redo and reset.
+- **Inspect and Edit** (Alt+E): works like the browser's inspector. Hover to see what is under the mouse and click to select it, also inside a Three.js 3D view. A searchable tree shows the page or the 3D scene, and the panel below edits the selection: text, style, links, images and HTML, or position, rotation, scale, color, opacity, textures, shader values and 3D text. Use **Replace this with** to turn anything, including a 3D object, into an image or text, or drop an image file on it or paste one with Ctrl+V. Drag a selection to move it, Shift+drag rotates a 3D object. Includes undo, redo and reset.
 - **Edit Text** (Alt+T): click text on the page, or edit the list of text drawn into canvas and WebGL. Text from MSDF or bitmap 3D fonts is changed by typing it exactly as shown; the app warns if the font has no glyph for a new character.
 - **Replace Images, Video, Audio & More**: swap images, GIFs, video, audio, fonts, `.glb`/`.gltf` models and Basis-compressed `.ktx2` textures. Use **Replace with text** on logos stored as distance-field `.ktx2` textures (needs Python 3.14). The original is kept so you can restore it. Draco `.drc` geometry, `.basis` files and text modelled into 3D geometry cannot be changed this way.
 
 Edits are saved in the archive and included in **Export single HTML...**.
+
+The **Site** tab changes the whole site at once: replace text everywhere, swap colors and fonts, set the description and tab icon, and go through the images and links on the page. **Edit visually** in the app opens the site with the editor already on.
+
+## Keeping a copy healthy
+
+- **Check site** opens the copy in a hidden browser and lists page errors and missing files. It can download missing files from the live site and repair damaged Next.js page data. New captures get a quick check automatically.
+- **History** keeps earlier versions of changed files and edits, so you can go back to before any change.
+- **Duplicate** makes a separate copy to try out another version.
 
 ## Single HTML file
 
